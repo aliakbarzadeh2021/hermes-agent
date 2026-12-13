@@ -1557,9 +1557,12 @@ class TestProfileRestoration:
         from hermes_cli.backup import run_import
         run_import(args)
 
-        # Only valid profile should get a wrapper
-        assert (wrapper_dir / "valid").exists()
+        # Only valid profile should get a wrapper (`.bat` on Windows).
+        from hermes_cli.profiles import _wrapper_path
+        assert _wrapper_path("valid").exists()
+        assert not _wrapper_path("empty").exists()
         assert not (wrapper_dir / "empty").exists()
+        assert not (wrapper_dir / "empty.bat").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1596,7 +1599,13 @@ class TestSafeCopyDb:
         src.touch()
         dst.write_bytes(b"partial")
 
-        clock = iter((100.0, 100.5, 101.1))
+        clock = {"t": 100.0}
+
+        def fake_monotonic():
+            # Keep advancing past the busy deadline without exhausting an iterator —
+            # teardown / unrelated monotonic probes must not raise StopIteration.
+            clock["t"] += 0.6
+            return clock["t"]
 
         class FakeSourceConnection:
             def backup(self, _destination, *, pages, progress, sleep):
@@ -1628,7 +1637,7 @@ class TestSafeCopyDb:
             return next(connections)
 
         monkeypatch.setattr(sqlite3, "connect", fake_connect)
-        monkeypatch.setattr(backup_mod.time, "monotonic", lambda: next(clock))
+        monkeypatch.setattr(backup_mod.time, "monotonic", fake_monotonic)
         monkeypatch.setattr(Path, "unlink", assert_closed_before_unlink)
 
         assert backup_mod._safe_copy_db(src, dst, timeout_seconds=1.0) is False
@@ -1943,7 +1952,9 @@ class TestQuickSnapshotProjectsKanban:
         monkeypatch.setattr(bk, "_safe_copy_db", _spy)
         snap_id = create_quick_snapshot(hermes_home=hermes_home)
         # The board db was copied via _safe_copy_db (not raw copy).
-        assert any(s.endswith("boards/work/kanban.db") for s in called["db"]), called["db"]
+        assert any(
+            Path(s).as_posix().endswith("boards/work/kanban.db") for s in called["db"]
+        ), called["db"]
         copy = hermes_home / "state-snapshots" / snap_id / "kanban" / "boards" / "work" / "kanban.db"
         rows = sqlite3.connect(str(copy)).execute("SELECT * FROM tasks").fetchall()
         assert rows == [("w1", "ship")]
