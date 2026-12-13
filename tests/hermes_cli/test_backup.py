@@ -619,8 +619,7 @@ class TestImport:
 
         zip_path = tmp_path / "backup.zip"
         self._make_backup_zip(zip_path, {
-            "config.yaml": "model: test
-",
+            "config.yaml": "model: test\n",
             "foreign.db": b"not a database at all",
         })
 
