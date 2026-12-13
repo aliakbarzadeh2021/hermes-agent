@@ -145,9 +145,9 @@ The stage-by-stage contract: `apps/docs/content/en/developer-guide/cli-internals
   `hermes_dir_acl.grant_tree_user_access`): scopes out regenerable bulk trees
   (`TREE_REPAIR_SKIP_DIR_NAMES`: `cache`, `node_modules`, `__pycache__`), streams grants when
   pywin32 is importable, and defers at `REPAIR_BUDGET_SECONDS` instead of re-owing a half-hour
-  walk on every launch (#143124). Operator escape hatch: `HERMES_SKIP_WINDOWS_ACL_REPAIR`
-  (truthy; not a config.yaml key — same class as `HERMES_SKIP_CHMOD`). Never add an
-  unconditional full-home grant back onto the completion-tail critical path.
+  walk on every launch (#143124). Never add an unconditional full-home grant back onto the
+  completion-tail critical path; do not introduce a `HERMES_*` skip switch for this step.
+
 
 ## Profiles (multi-instance)
 

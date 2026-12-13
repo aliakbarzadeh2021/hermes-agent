@@ -137,19 +137,6 @@ def test_repair_scopes_out_regenerable_bulk_trees(monkeypatch, tmp_path):
     assert "installs/py/sitecustomize.py" in rel
 
 
-def test_repair_honours_operator_skip_env(monkeypatch, tmp_path, capsys):
-    """#143124: HERMES_SKIP_WINDOWS_ACL_REPAIR clears a wedged elevated host without waiting out
-    the walk; the step succeeds so the completion tail can finish and the gateway can start."""
-    (tmp_path / "home").mkdir()
-    granted, _runs = _fake_elevated(monkeypatch, tmp_path)
-    monkeypatch.setenv("HERMES_SKIP_WINDOWS_ACL_REPAIR", "1")
-
-    maint.repair_windows_home_acl(elevated=True)
-
-    assert granted == []
-    assert "HERMES_SKIP_WINDOWS_ACL_REPAIR" in capsys.readouterr().err
-
-
 def test_repair_defers_at_its_budget_instead_of_holding_the_next_launch(monkeypatch, tmp_path, capsys):
     """#143124: the step sits in front of every later launch while it is owed, so a repair that
     cannot finish in its window ends the step and hands over the command that finishes it."""

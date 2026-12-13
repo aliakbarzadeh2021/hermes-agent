@@ -11,8 +11,7 @@ gateway hostage. The repair therefore:
   granted at the directory itself and not descended into;
 - streams grants when the per-entry writer is available (never materialises the whole tree first);
 - runs under a wall-clock budget and defers the rest with the one ``icacls`` command that finishes
-  it, instead of failing the step and re-entering the same half-hour on every launch;
-- honours ``HERMES_SKIP_WINDOWS_ACL_REPAIR`` so an operator can clear a wedged launch without waiting.
+  it, instead of failing the step and re-entering the same half-hour on every launch.
 """
 import logging
 import sys
@@ -50,17 +49,7 @@ def repair_windows_home_acl(*, elevated: bool | None = None, budget_s: float | N
     unbounded). A budget that runs out is not a failure: the grants already written stay, the step
     reports what is left and the command that finishes it, and the tail completes so the next launch
     is not made to repeat the same half-hour.
-
-    Set ``HERMES_SKIP_WINDOWS_ACL_REPAIR`` to a truthy value to skip the step entirely (operator
-    recovery for a wedged elevated host; not a user config key).
     """
-    from utils.env import env_var_enabled
-
-    if env_var_enabled("HERMES_SKIP_WINDOWS_ACL_REPAIR"):
-        print("  ⏭ Windows ACL repair skipped (HERMES_SKIP_WINDOWS_ACL_REPAIR)",
-              file=sys.stderr, flush=True)
-        return
-
     from hermes_dir_acl import AclGrantDeferred, grant_tree_user_access, process_is_elevated
     if not (process_is_elevated() if elevated is None else elevated):
         # Only an elevated update leaves Administrators-only entries, and only an elevated token
