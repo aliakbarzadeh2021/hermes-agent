@@ -1638,6 +1638,8 @@ class TestSafeCopyDb:
 
         monkeypatch.setattr(sqlite3, "connect", fake_connect)
         monkeypatch.setattr(backup_mod.time, "monotonic", fake_monotonic)
+        import hermes_cli.backup_sqlite as backup_sqlite_mod
+        monkeypatch.setattr(backup_sqlite_mod.time, "monotonic", fake_monotonic)
         monkeypatch.setattr(Path, "unlink", assert_closed_before_unlink)
 
         assert backup_mod._safe_copy_db(src, dst, timeout_seconds=1.0) is False
