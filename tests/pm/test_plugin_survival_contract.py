@@ -49,8 +49,21 @@ def _write_enabled(home: Path, enabled: list, provider: str | None = None) -> No
         yaml.safe_dump(cfg, f)
 
 
+def _uv_bin() -> str | None:
+    """``uv`` on PATH, else PM's installed launcher (test hermetic PATH often omits the tool dir)."""
+    found = shutil.which("uv")
+    if found:
+        return found
+    try:
+        from pm.install import uv_launcher
+        path = uv_launcher("uv")
+    except Exception:
+        return None
+    return os.fspath(path) if path is not None else None
+
+
 def _uv_available() -> bool:
-    return shutil.which("uv") is not None
+    return _uv_bin() is not None
 
 
 # 1. Sidecar with no root dependency surface never joins the union
@@ -147,8 +160,11 @@ def admission_env(tmp_path, monkeypatch):
     )
     # the venv package's stamp digest + lock seed read core/uv.lock —
     # produce a real one (no deps: uv lock resolves offline)
+    uv = _uv_bin()
+    if uv is None:
+        pytest.skip("uv not available")
     subprocess.run(
-        [shutil.which("uv"), "lock"], cwd=core, check=True,
+        [uv, "lock"], cwd=core, check=True,
         capture_output=True, text=True, timeout=120,
     )
     home = tmp_path / "home"
@@ -174,7 +190,7 @@ def admission_env(tmp_path, monkeypatch):
         return ensure.sync_venv(*args, **kwargs)
 
     monkeypatch.setattr("pm.client.sync_venv", in_process_sync)
-    monkeypatch.setattr("pm._uv._toolchain", lambda **kwargs: (Path(shutil.which("uv")), Path(sys.executable)))
+    monkeypatch.setattr("pm._uv._toolchain", lambda **kwargs: (Path(uv), Path(sys.executable)))
     return tmp_path, home
 
 
@@ -206,7 +222,7 @@ def test_conflicting_candidate_refused_unenabled_and_unimported(admission_env):
     marker = wrapper / "mnemosyne-wrapper.json"
     marker.write_bytes(b'{"wrapper":true}\n')
     sidecar = tmp_path / "external-sidecar"
-    subprocess.run([shutil.which("uv"), "venv", "--python", sys.executable, str(sidecar)], check=True, capture_output=True, timeout=60)
+    subprocess.run([_uv_bin(), "venv", "--python", sys.executable, str(sidecar)], check=True, capture_output=True, timeout=60)
     sidecar_python = sidecar / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     before = marker.read_bytes()
 
@@ -675,7 +691,7 @@ def test_plugin_requiring_a_newer_hermes_sits_out_until_hermes_fits(admission_en
     manifest = core / "pyproject.toml"  # a selected extra naming core binds to the workspace root
     manifest.write_text(manifest.read_text().replace('name = "fake-core"', 'name = "hermes-agent"')
                         + "[project.optional-dependencies]\nchosen = []\n")  # core's extras are what a sync selects
-    subprocess.run([shutil.which("uv"), "lock"], cwd=core, check=True, capture_output=True, timeout=120)
+    subprocess.run([_uv_bin(), "lock"], cwd=core, check=True, capture_output=True, timeout=120)
     running = {"version": "1.0.0"}
     monkeypatch.setattr(plugins_manifest, "running_hermes_version", lambda: running["version"])
     for name in ("fits", "needs-newer"):
@@ -804,7 +820,7 @@ def test_update_disables_a_shared_metadata_only_plugin_in_every_profile(admissio
     manifest.write_text(manifest.read_text(encoding="utf-8")
                         + f'[tool.uv]\nno-index = true\nfind-links = [{json.dumps(wheels.as_posix())}]\n',
                         encoding="utf-8")
-    subprocess.run([shutil.which("uv"), "lock"], cwd=core, check=True, capture_output=True, timeout=120)
+    subprocess.run([_uv_bin(), "lock"], cwd=core, check=True, capture_output=True, timeout=120)
     profile = home / "profiles" / "work"
     for root in (home, profile):
         ok, broken = root / "plugins" / "shared-ok", root / "plugins" / "shared-broken"
@@ -852,7 +868,7 @@ def test_shared_plugin_one_profile_re_enables_is_retried_in_the_other(admission_
     manifest.write_text(manifest.read_text(encoding="utf-8")
                         + f'[tool.uv]\nno-index = true\nfind-links = [{json.dumps(wheels.as_posix())}]\n',
                         encoding="utf-8")
-    subprocess.run([shutil.which("uv"), "lock"], cwd=core, check=True, capture_output=True, timeout=120)
+    subprocess.run([_uv_bin(), "lock"], cwd=core, check=True, capture_output=True, timeout=120)
     profile = home / "profiles" / "work"
     for root in (home, profile):
         ok, broken = root / "plugins" / "shared-ok", root / "plugins" / "shared-broken"

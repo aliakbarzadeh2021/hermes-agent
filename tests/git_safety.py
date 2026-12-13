@@ -28,6 +28,10 @@ def _git_argv_tail(cmd):
         # Popen(args=None, executable=...) and shell-less spawns without argv: nothing to classify.
         return None
     if isinstance(cmd, (list, tuple)):
+        # A fixture that built ``[shutil.which("uv"), ...]`` with uv missing used to TypeError here
+        # inside the live-system guard (#168540 transaction suite) instead of letting the spawn fail.
+        if any(token is None for token in cmd):
+            return None
         tokens = [os.fsdecode(t) for t in cmd]
     else:
         try:

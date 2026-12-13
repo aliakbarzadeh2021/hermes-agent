@@ -48,6 +48,14 @@ def test_guard_blocks_native_and_shell_git_mutations_without_touching_checkout(t
     assert not (ordinary / "sentinel").exists()
 
 
+def test_argv_with_a_missing_executable_is_not_classified_as_git():
+    """A list argv whose first entry is None (e.g. which('uv') missed) must not TypeError."""
+    from tests.git_safety import blocked_git_mutation, _git_argv_tail
+
+    assert _git_argv_tail([None, "lock"]) is None
+    assert blocked_git_mutation([None, "lock"], {"cwd": "."}, ()) is None
+
+
 def test_checkout_guard_covers_write_verbs_without_blocking_queries(tmp_path):
     from tests.git_safety import blocked_git_mutation
 
