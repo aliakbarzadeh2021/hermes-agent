@@ -5,11 +5,25 @@ No test pretends to be on Windows: elevation is a host fact the functions take a
 process_is_elevated probe stands in for it on a production path), and only the native writer
 (``_grant_with_pywin32``) is replaced, to record what an elevated grant would have touched."""
 import os
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
 import hermes_dir_acl
+
+
+def _dir_link(link: Path, target: Path) -> None:
+    """Directory symlink, or an NTFS junction when the host lacks symlink privilege (WinError 1314)."""
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        target.mkdir(parents=True, exist_ok=True)
+        subprocess.check_call(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 @pytest.mark.platforms("posix")
@@ -106,7 +120,7 @@ def test_make_user_dir_refuses_an_existing_leaf_that_is_a_link(elevated_windows,
     home, outside, touched = elevated_windows
     (home / "cache").mkdir()
     planted = home / "cache" / "images"
-    planted.symlink_to(outside, target_is_directory=True)
+    _dir_link(planted, outside)
     with caplog.at_level("WARNING", logger="hermes_dir_acl"):
         hermes_dir_acl.make_user_dir(planted, parents=True, exist_ok=True)
         hermes_dir_acl.make_user_dir(planted, parents=True, exist_ok=True)
@@ -116,7 +130,7 @@ def test_make_user_dir_refuses_an_existing_leaf_that_is_a_link(elevated_windows,
 
 def test_make_user_dir_refuses_a_link_among_its_ancestors_in_the_home(elevated_windows):
     home, outside, touched = elevated_windows
-    (home / "cache").symlink_to(outside, target_is_directory=True)
+    _dir_link(home / "cache", outside)
     made = hermes_dir_acl.make_user_dir(home / "cache" / "images" / "x", parents=True, exist_ok=True)
     assert made.is_dir()  # the mkdir itself still happens (it lands where the user's own link points)
     assert touched == [], "a grant went through a planted link"
@@ -125,7 +139,7 @@ def test_make_user_dir_refuses_a_link_among_its_ancestors_in_the_home(elevated_w
 def test_grant_user_access_refuses_a_link_directly(elevated_windows):
     home, outside, touched = elevated_windows
     link = home / "logs"
-    link.symlink_to(outside, target_is_directory=True)
+    _dir_link(link, outside)
     assert hermes_dir_acl.grant_user_access(link) is False
     assert hermes_dir_acl.grant_user_access(link / "deeper") is False
     assert touched == []
@@ -136,7 +150,7 @@ def test_make_user_dir_still_grants_real_dirs_under_a_linked_home(tmp_path, monk
     real = tmp_path / "real-home"
     real.mkdir()
     linked = tmp_path / "linked-home"
-    linked.symlink_to(real, target_is_directory=True)
+    _dir_link(linked, real)
     monkeypatch.setenv("HERMES_HOME", str(linked))
     monkeypatch.setattr(hermes_dir_acl, "process_is_elevated", lambda: True)
     monkeypatch.setattr(hermes_dir_acl, "_granted", set())
@@ -153,8 +167,8 @@ def test_tree_walk_skips_symlinks_and_never_enters_them(tmp_path):
     (root / "a" / "f.txt").write_text("x")
     outside = tmp_path / "outside"
     (outside / "deep").mkdir(parents=True)
-    (root / "a" / "jn").symlink_to(outside, target_is_directory=True)
-    (root / "flink").symlink_to(outside / "deep")
+    _dir_link(root / "a" / "jn", outside)
+    _dir_link(root / "flink", outside / "deep")
     skipped = []
     seen = {p.relative_to(root).as_posix(): d for p, d in hermes_dir_acl.iter_tree_without_reparse_points(root, skipped)}
     assert seen == {".": True, "a": True, "a/b": True, "a/f.txt": False}
@@ -186,7 +200,7 @@ def test_tree_grant_never_touches_a_target_outside_the_home(elevated_windows):
     home, outside, touched = elevated_windows
     (home / "sessions").mkdir()
     (home / "sessions" / "s.json").write_text("{}")
-    (home / "sessions" / "jn").symlink_to(outside, target_is_directory=True)
+    _dir_link(home / "sessions" / "jn", outside)
     (home / "hardlink.exe").hardlink_to(outside / "app.exe")
     granted, skipped, failed = hermes_dir_acl.grant_tree_user_access(home)
     assert _escapes(touched, outside) == [] and failed == []
@@ -200,6 +214,61 @@ def test_tree_grant_is_a_noop_unelevated(tmp_path, monkeypatch):
     assert hermes_dir_acl.grant_tree_user_access(tmp_path) == (0, [], [])  # the probe off an elevated Windows host
 
 
+def test_tree_grant_streams_the_walk_and_honours_its_deadline(tmp_path, monkeypatch):
+    """#143124: the walk was list()ed into ~1.6 GB before the first grant. Consumed as it yields, a
+    deadline can stop it between entries, and the grant it already wrote stands."""
+    seen = []
+
+    def walk(_root, _skipped, **_kwargs):
+        for i in range(5000):
+            seen.append(i)
+            yield tmp_path / f"e{i}", False
+
+    monkeypatch.setattr(hermes_dir_acl, "iter_tree_without_reparse_points", walk)
+    monkeypatch.setattr(hermes_dir_acl, "_native_writer_importable", lambda: True)
+    monkeypatch.setattr(hermes_dir_acl, "_grant_with_pywin32", lambda *_a, **_k: False)
+
+    with pytest.raises(hermes_dir_acl.AclGrantDeferred) as deferred:
+        hermes_dir_acl.grant_tree_user_access(
+            tmp_path, elevated=True, deadline=time.monotonic() - 1)
+
+    assert len(seen) == 1  # one yielded entry, not the whole tree materialised first
+    assert deferred.value.granted == 0
+
+
+def test_tree_grant_reports_progress_while_it_grants(tmp_path, monkeypatch):
+    monkeypatch.setattr(hermes_dir_acl, "_native_writer_importable", lambda: True)
+    monkeypatch.setattr(hermes_dir_acl, "_grant_with_pywin32", lambda *_a, **_k: False)
+    monkeypatch.setattr(hermes_dir_acl, "_TREE_GRANT_PROGRESS_EVERY", 2)
+    home = tmp_path / "progress-home"
+    home.mkdir()
+    (home / "a").write_text("x")
+    calls = []
+
+    granted, _skipped, _failed = hermes_dir_acl.grant_tree_user_access(
+        home, elevated=True, progress=lambda g, _s, _f: calls.append(g))
+
+    assert granted == 2 and calls == [2]  # the dir and the file
+
+
+def test_tree_walk_prunes_named_directories_without_descending(tmp_path):
+    """#143124: skip_dir_names yields the directory (so it can take an inheriting ACE) and does not
+    enter it — the bulk of a large HERMES_HOME is regenerable cache / node_modules / __pycache__."""
+    home = tmp_path / "home"
+    (home / "cache" / "deep").mkdir(parents=True)
+    (home / "cache" / "deep" / "blob").write_bytes(b"x")
+    (home / "keep").mkdir()
+    (home / "keep" / "file.txt").write_text("x")
+    skipped = []
+    seen = {
+        "." if path == home else path.relative_to(home).as_posix()
+        for path, _is_dir in hermes_dir_acl.iter_tree_without_reparse_points(
+            home, skipped, skip_dir_names={"cache"})
+    }
+    assert seen == {".", "cache", "keep", "keep/file.txt"}
+    assert "cache/deep" not in seen and "cache/deep/blob" not in seen
+
+
 @pytest.mark.parametrize("shape", ["symlink-only", "symlink-before-a-file", "hardlink-only", "nested-hardlink"])
 def test_icacls_fallback_refuses_any_link_in_the_subtree(tmp_path, monkeypatch, shape):
     """Review-9 (b): the prewalk checked inside the loop, so a link met after the last yield
@@ -210,7 +279,7 @@ def test_icacls_fallback_refuses_any_link_in_the_subtree(tmp_path, monkeypatch, 
     root = tmp_path / "home"
     root.mkdir()
     if shape.startswith("symlink"):
-        (root / "a-link").symlink_to(outside, target_is_directory=True)
+        _dir_link(root / "a-link", outside)
         if shape == "symlink-before-a-file":
             (root / "z-file").write_text("x")
     elif shape == "hardlink-only":
@@ -290,7 +359,7 @@ def test_repairing_an_existing_dir_also_grants_what_is_already_inside_it(tmp_pat
     (locks / "telegram-bot-token-x.lock").write_text("{}")
     outside = tmp_path / "outside"
     outside.mkdir()
-    (locks / "jn").symlink_to(outside, target_is_directory=True)
+    _dir_link(locks / "jn", outside)
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(hermes_dir_acl, "_granted", set())
     writes = []
@@ -324,15 +393,20 @@ def test_icacls_tree_fallback_walks_the_tree_once(tmp_path, monkeypatch):
         (home / f).write_text("x")
     outside = tmp_path / "outside"
     outside.mkdir()
-    (home / "dirty" / "jn").symlink_to(outside, target_is_directory=True)
+    _dir_link(home / "dirty" / "jn", outside)
+    monkeypatch.setattr(hermes_dir_acl, "_native_writer_importable", lambda: False)
     monkeypatch.setattr(hermes_dir_acl, "_grant_with_pywin32", _no_pywin32)
     monkeypatch.setattr(hermes_dir_acl, "_whoami_sid", lambda: "S-1-5-21-1-2-3-1001")
     calls = []
     monkeypatch.setattr(hermes_dir_acl.subprocess, "run", lambda argv, **_k: calls.append(Path(argv[1])))
     walks = []
     real_iter = hermes_dir_acl.iter_tree_without_reparse_points
-    monkeypatch.setattr(hermes_dir_acl, "iter_tree_without_reparse_points",
-                        lambda root, skipped: walks.append(root) or real_iter(root, skipped))
+
+    def record_walk(root, skipped, **kwargs):
+        walks.append(root)
+        return real_iter(root, skipped, **kwargs)
+
+    monkeypatch.setattr(hermes_dir_acl, "iter_tree_without_reparse_points", record_walk)
 
     granted, skipped, failed = hermes_dir_acl.grant_tree_user_access(home, elevated=True)
 
@@ -341,6 +415,66 @@ def test_icacls_tree_fallback_walks_the_tree_once(tmp_path, monkeypatch):
     assert sorted(p.relative_to(home).as_posix() for p in calls) == clean
     assert sorted(p.relative_to(tmp_path).as_posix() for p in skipped) == ["home", "home/dirty", "home/dirty/jn"]
     assert failed == [] and granted == len(clean)
+
+
+def test_icacls_fallback_bounds_its_materialised_walk_by_the_deadline(tmp_path, monkeypatch):
+    """#145990 review (@AtlasOmnia): the fallback accepted *deadline* and ignored it — the link map
+    walk ran to completion before the first grant, so a home big enough to eat the whole budget in
+    that walk could still hold the update tail, and the next launch, hostage. It defers now, and
+    nothing has been written at that point so there is nothing to resume wrongly."""
+    seen = []
+
+    def walk(_root, _skipped, **_kwargs):
+        for i in range(5000):
+            seen.append(i)
+            yield tmp_path / f"e{i}", False
+
+    monkeypatch.setattr(hermes_dir_acl, "iter_tree_without_reparse_points", walk)
+    monkeypatch.setattr(hermes_dir_acl, "_native_writer_importable", lambda: False)
+    calls = []
+    monkeypatch.setattr(hermes_dir_acl.subprocess, "run", lambda argv, **_k: calls.append(argv))
+
+    with pytest.raises(hermes_dir_acl.AclGrantDeferred) as deferred:
+        hermes_dir_acl.grant_tree_user_access(
+            tmp_path, elevated=True, deadline=time.monotonic() - 1)
+
+    assert len(seen) == 1, "the walk stops at the deadline instead of materialising the whole tree"
+    assert calls == [], "no grant ran, so the deferral has nothing to keep"
+    assert deferred.value.granted == 0
+
+
+def test_icacls_fallback_bounds_its_grants_by_the_deadline(tmp_path, monkeypatch):
+    """The second stage is bounded too: the entries were walked inside the budget, then the budget
+    expires between grants — what was granted stands, the rest defers. Without this the fallback
+    could still spawn one icacls per entry for a 562k-entry home."""
+    home = tmp_path / "home"
+    home.mkdir()
+    for name in ("f1", "f2", "f3"):
+        (home / name).write_text("x")
+    monkeypatch.setattr(hermes_dir_acl, "_grant_with_pywin32", _no_pywin32)
+    monkeypatch.setattr(hermes_dir_acl, "_whoami_sid", lambda: "S-1-5-21-1-2-3-1001")
+    granted_paths = []
+    monkeypatch.setattr(hermes_dir_acl.subprocess, "run",
+                        lambda argv, **_k: granted_paths.append(Path(argv[1])))
+
+    class _Budget:
+        """monotonic() inside the budget for the first *inside* calls, past it from then on."""
+
+        def __init__(self, inside):
+            self.calls = 0
+            self.inside = inside
+
+        def monotonic(self):
+            self.calls += 1
+            return 0.0 if self.calls <= self.inside else 1_000.0
+
+    entries = list(hermes_dir_acl.iter_tree_without_reparse_points(home, []))
+    monkeypatch.setattr(hermes_dir_acl, "time", _Budget(inside=2))
+
+    with pytest.raises(hermes_dir_acl.AclGrantDeferred) as deferred:
+        hermes_dir_acl._grant_entries(home, str(home), entries, [], deadline=100.0)
+
+    assert deferred.value.granted == 2 and len(granted_paths) == 2
 
 
 def _no_pywin32(*_a, **_k):

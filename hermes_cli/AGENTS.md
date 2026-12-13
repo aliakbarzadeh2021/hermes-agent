@@ -141,6 +141,13 @@ The stage-by-stage contract: `apps/docs/content/en/developer-guide/cli-internals
   `update_serve_obligations.py` are a FROZEN compat surface (`tests/compat/old_updater_surface.json`):
   removing a name bricks releases mid-update.
 - Read #92091 (gateway-owned control socket) before adding any process-scan heuristic.
+- Windows elevated `windows_home_acl` (`update_windows_acl.repair_windows_home_acl` →
+  `hermes_dir_acl.grant_tree_user_access`): scopes out regenerable bulk trees
+  (`TREE_REPAIR_SKIP_DIR_NAMES`: `cache`, `node_modules`, `__pycache__`), streams grants when
+  pywin32 is importable, and defers at `REPAIR_BUDGET_SECONDS` instead of re-owing a half-hour
+  walk on every launch (#143124). Operator escape hatch: `HERMES_SKIP_WINDOWS_ACL_REPAIR`
+  (truthy; not a config.yaml key — same class as `HERMES_SKIP_CHMOD`). Never add an
+  unconditional full-home grant back onto the completion-tail critical path.
 
 ## Profiles (multi-instance)
 
