@@ -765,7 +765,14 @@ export function AppContextMenu() {
       }
 
       claimContextMenuGesture(event)
-      openDomContextMenu(event.clientX, event.clientY, target)
+      // Open on the next task. Chromium hit-tests for its own context-menu
+      // params (isEditable, misspelledWord, dictionarySuggestions) after this
+      // listener returns; opening the modal menu synchronously sets
+      // `pointer-events: none` on <body> first, so Chromium reported empty
+      // and the spell-check forward never fired. The facts may now arrive
+      // before the menu exists; the store buffers them (augmentSpellcheck).
+      const { clientX, clientY } = event
+      window.setTimeout(() => openDomContextMenu(clientX, clientY, target), 0)
     }
 
     window.addEventListener('contextmenu', onContextMenu, true)
@@ -773,8 +780,8 @@ export function AppContextMenu() {
     return () => window.removeEventListener('contextmenu', onContextMenu, true)
   }, [])
 
-  // Spell-check facts arrive from main after the menu opens (Chromium reports
-  // them on its own context-menu event); attach them to the open menu.
+  // Spell-check facts arrive from main around the deferred menu open
+  // (Chromium reports them on its own context-menu event); attach them.
   useEffect(() => window.hermesDesktop?.onContextMenuSpellcheck?.(augmentSpellcheck), [])
 
   if (!open) {
