@@ -450,6 +450,7 @@ import {
   profileRouteConnections,
   undialedSshRouteSeeds
 } from './plugin-profile-routes'
+import { preparePooledLocalRuntime } from './pool-local-runtime'
 import { resolvePortalBaseUrl } from './portal-session'
 import { readPreUpdateBackupEnabled } from './pre-update-backup-config'
 import { registerPreparedSubmissions } from './prepared-submissions'
@@ -714,7 +715,12 @@ import {
   windowSize
 } from './window-state'
 import { hiddenWindowsChildOptions } from './windows-child-options'
-import { buildPathExtCandidates, chooseUpdaterArgs, resolveVenvHermesCommand } from './windows-hermes-path'
+import {
+  buildPathExtCandidates,
+  chooseUpdaterArgs,
+  resolveVenvHermesCommand,
+  windowsBootstrapRecoveryHandoffBlockReason
+} from './windows-hermes-path'
 import {
   connectWindowsRemote,
   detectRemotePlatform,
@@ -4262,6 +4268,17 @@ async function applyUpdates(): Promise<UpdaterApplyResultWire> {
 
 async function handOffWindowsBootstrapRecovery(reason) {
   if (!IS_WINDOWS || !IS_PACKAGED) {
+    return false
+  }
+
+  // IGNORE_EXISTING intentionally yields bootstrap-needed so first-run can
+  // offer connect-or-install. Treating that sentinel as a broken install and
+  // handing off to hermes-setup --update bypasses the choice (#169082).
+  const ignoreExistingBlock = windowsBootstrapRecoveryHandoffBlockReason(process.env)
+
+  if (ignoreExistingBlock) {
+    rememberLog(`[bootstrap] refusing updater recovery hand-off: ${ignoreExistingBlock}`)
+
     return false
   }
 
@@ -10720,12 +10737,15 @@ const preflightGateway = createPreflightGatewayRunner({ buildParentEnv: profile 
 // Resolve the connection descriptor for a named profile that is not the
 // primary: attach to (or start) its canonical local gateway via
 // `hermes gateway ensure`, or verify and describe its remote. Mirrors the local
-// portion of startHermes() without the boot-progress UI, bootstrap, or
-// first-run handling (those belong to the primary only). `opts.forceLocal`
-// skips remote resolution entirely (the registry 'local' entry means THIS
-// machine regardless of the v1 routing table); `opts.poolKey` is the
-// backendPool key when it differs from the profile name (composite registry
-// scopes) so failure cleanup forgets the right entry.
+// portion of startHermes() without the boot-progress UI (that belongs to the
+// primary). Bootstrap-needed still goes through the first-run setup gate before
+// ensureRuntime — otherwise a remote-primary forced-local dial with
+// HERMES_DESKTOP_IGNORE_EXISTING=1 hands off to hermes-setup --update and
+// never offers connect-or-install (#169082). `opts.forceLocal` skips remote
+// resolution entirely (the registry 'local' entry means THIS machine regardless
+// of the v1 routing table); `opts.poolKey` is the backendPool key when it
+// differs from the profile name (composite registry scopes) so failure cleanup
+// forgets the right entry.
 async function dialPoolBackend(profile, entry, opts: { forceLocal?: boolean; poolKey?: string } = {}) {
   const poolKey = opts.poolKey || profile
 
@@ -10761,10 +10781,12 @@ async function dialPoolBackend(profile, entry, opts: { forceLocal?: boolean; poo
   const preflightOnce = { ran: false }
 
   const connection = await launchedProfiles.startLocally(profile, ensureLocalGateway, async () => {
-    const backend = await ensureRuntime(
-      await resolveHermesBackend(['--profile', profile, 'gateway', 'ensure', '--json']),
-      () => assertPoolEntryStillOwned(poolKey, entry)
-    )
+    const backend = await preparePooledLocalRuntime({
+      resolveBackend: () => resolveHermesBackend(['--profile', profile, 'gateway', 'ensure', '--json']),
+      waitForDecision: resolved => getFirstRunSetupGate().wait(resolved, bootstrapRepairRequested),
+      ensureRuntime: resolved =>
+        ensureRuntime(resolved, () => assertPoolEntryStillOwned(poolKey, entry))
+    })
 
     profileDeletionGate.assertCanStart(profile)
     assertPoolEntryStillOwned(poolKey, entry)

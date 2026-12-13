@@ -16,7 +16,12 @@ import assert from 'node:assert/strict'
 
 import { test } from 'vitest'
 
-import { buildPathExtCandidates, chooseUpdaterArgs, resolveVenvHermesCommand } from './windows-hermes-path'
+import {
+  buildPathExtCandidates,
+  chooseUpdaterArgs,
+  resolveVenvHermesCommand,
+  windowsBootstrapRecoveryHandoffBlockReason
+} from './windows-hermes-path'
 
 test('buildPathExtCandidates: Windows tries PATHEXT extensions before the empty extension', () => {
   const extensions = buildPathExtCandidates('.COM;.EXE;.BAT;.CMD', true)
@@ -42,6 +47,16 @@ test('buildPathExtCandidates: non-Windows only tries the bare name', () => {
 test('chooseUpdaterArgs preserves the target and requires a usable runtime, not a marker', () => {
   assert.deepEqual(chooseUpdaterArgs({ runtimeUsable: true }, 'release/1.2'), ['--update', '--branch', 'release/1.2'])
   assert.deepEqual(chooseUpdaterArgs({ runtimeUsable: false }, 'release/1.2'), ['--repair', '--branch', 'release/1.2'])
+})
+
+test('windowsBootstrapRecoveryHandoffBlockReason refuses updater hand-off when IGNORE_EXISTING is set (#169082)', () => {
+  assert.match(
+    windowsBootstrapRecoveryHandoffBlockReason({ HERMES_DESKTOP_IGNORE_EXISTING: '1' }) || '',
+    /HERMES_DESKTOP_IGNORE_EXISTING=1/
+  )
+  assert.equal(windowsBootstrapRecoveryHandoffBlockReason({}), null)
+  assert.equal(windowsBootstrapRecoveryHandoffBlockReason({ HERMES_DESKTOP_IGNORE_EXISTING: 'true' }), null)
+  assert.equal(windowsBootstrapRecoveryHandoffBlockReason({ HERMES_DESKTOP_IGNORE_EXISTING: '0' }), null)
 })
 
 function makeDeps(overrides: Partial<Parameters<typeof resolveVenvHermesCommand>[2]> = {}) {

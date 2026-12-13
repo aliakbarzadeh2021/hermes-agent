@@ -16,6 +16,9 @@
  *      can outlive a deleted venv, while the updater needs BOTH the venv Python
  *      and Hermes launcher. Marker-only or partial runtimes must use --repair;
  *      only a runnable pair can use --update.
+ *   2b. windowsBootstrapRecoveryHandoffBlockReason() — IGNORE_EXISTING=1 makes
+ *      bootstrap-needed on purpose; never hand that off to hermes-setup
+ *      --update (#169082).
  *   3. resolveVenvHermesCommand() — unwrapWindowsVenvHermesCommand() returned
  *      the venv python with NO runtime probe (bypassing the caller's
  *      --version check too), so a venv broken mid-update (e.g. missing
@@ -72,6 +75,25 @@ export interface BootstrapRecoverySignals {
 
 export function chooseUpdaterArgs(signals: BootstrapRecoverySignals, branch: string): string[] {
   return signals.runtimeUsable ? ['--update', '--branch', branch] : ['--repair', '--branch', branch]
+}
+
+/**
+ * When to refuse the Windows packaged updater recovery hand-off for a
+ * `bootstrap-needed` resolve. `HERMES_DESKTOP_IGNORE_EXISTING=1` intentionally
+ * skips every discovered local runtime and returns that sentinel so first-run
+ * setup (connect or install) can run. Handing off to `hermes-setup --update`
+ * would treat the skip as a broken install, quit Desktop, and bypass the
+ * choice — especially on a remote-primary boot that later force-dials "This
+ * device" (#169082).
+ */
+export function windowsBootstrapRecoveryHandoffBlockReason(
+  env: NodeJS.ProcessEnv = process.env
+): string | null {
+  if (env.HERMES_DESKTOP_IGNORE_EXISTING === '1') {
+    return 'HERMES_DESKTOP_IGNORE_EXISTING=1; bootstrap-needed is intentional, not a broken install'
+  }
+
+  return null
 }
 
 export interface ResolveVenvHermesCommandDeps {

@@ -87,6 +87,12 @@ connections mint a fresh ticket on every dial (only a confirmed 401/403 means re
 test exercises the leg you will actually use; `persist:` partition names avoid anything Electron
 percent-escapes (`electron/oauth-partition.ts`).
 
+`HERMES_DESKTOP_IGNORE_EXISTING=1` intentionally resolves to `bootstrap-needed` so first-run can
+offer connect-or-install. A remote-primary boot that later force-dials "This device" must still
+wait on that gate before `ensureRuntime`, and must not treat the sentinel as a broken install that
+hands off to `hermes-setup --update` (`electron/pool-local-runtime.ts`,
+`windowsBootstrapRecoveryHandoffBlockReason`, #169082).
+
 ## Guest content never opens anything by itself
 
 Artifact iframes and the preview `<webview>` never drive the OS browser on their own
