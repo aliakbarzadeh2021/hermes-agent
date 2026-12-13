@@ -8,13 +8,22 @@ import {
   $repoStatusByCwd,
   $repoStatusLoading,
   _resetCodingStatusForTests,
+  openWorktreeDialog,
   refreshAllRepoStatuses,
   refreshRepoStatus,
   registerRepoStatusCwd,
   repoChangeKindForPath,
   repoStatusForCwd
 } from './coding-status'
-import { $currentCwd, $selectedStoredSessionId } from './session'
+import { $projectScope, ALL_PROJECTS } from './project-scope'
+import { $worktreeDialog } from './projects'
+import {
+  $activeSessionId,
+  $currentCwd,
+  $selectedStoredSessionId,
+  commitWorkspaceCwdForSelectedSession
+} from './session'
+import { $sessionStates } from './session-states'
 
 const sampleStatus: HermesRepoStatus = {
   branch: 'feature/login',
@@ -255,6 +264,56 @@ describe('refreshRepoStatus', () => {
     expect(repoStatusForCwd('/main').get()).toEqual(sampleStatus)
 
     release?.()
+  })
+})
+
+describe('openWorktreeDialog', () => {
+  afterEach(() => {
+    $worktreeDialog.set(null)
+    commitWorkspaceCwdForSelectedSession('')
+    $activeSessionId.set(null)
+    $sessionStates.set({})
+    $selectedStoredSessionId.set(null)
+    _resetCodingStatusForTests()
+  })
+
+  it('opens for the repository selected in an unsent chat outside a project', async () => {
+    $projectScope.set(ALL_PROJECTS)
+    $selectedStoredSessionId.set(null)
+    $activeSessionId.set(null)
+    commitWorkspaceCwdForSelectedSession('/draft-repo')
+    $repoStatusByCwd.set({ '/draft-repo': sampleStatus })
+
+    await openWorktreeDialog()
+
+    expect($worktreeDialog.get()?.repoPath).toBe('/draft-repo')
+  })
+
+  it('opens for the focused workspace when a live runtime has no cwd yet', async () => {
+    $projectScope.set(ALL_PROJECTS)
+    $selectedStoredSessionId.set('chat-1')
+    $activeSessionId.set('runtime-1')
+    $sessionStates.set({ 'runtime-1': { cwd: '', storedSessionId: 'chat-1' } as never })
+    commitWorkspaceCwdForSelectedSession('C:\\Users\\me\\repo')
+    $repoStatusByCwd.set({ 'c:/users/me/repo': sampleStatus })
+
+    await openWorktreeDialog()
+
+    expect($worktreeDialog.get()?.repoPath).toBe('C:\\Users\\me\\repo')
+  })
+})
+
+describe('Windows path identity', () => {
+  afterEach(() => {
+    _resetCodingStatusForTests()
+  })
+
+  it('shares one coding-rail status across slash and drive-letter spellings', async () => {
+    stubProbe(async () => sampleStatus)
+    await refreshRepoStatus('C:\\Users\\me\\repo')
+
+    expect(repoStatusForCwd('C:/Users/me/repo').get()).toEqual(sampleStatus)
+    expect(repoStatusForCwd('c:\\Users\\me\\repo').get()).toEqual(sampleStatus)
   })
 })
 

@@ -1714,7 +1714,11 @@ export function ChatBar({
               {!hudMode && !guidedChat && (
                 <StatusDrawerToggle
                   collapsed={statusDrawerCollapsed}
-                  controls={`${statusDrawerId} ${codingDrawerId}`}
+                  // Only the ephemeral status stack (todos / subagents) folds.
+                  // The git coding strip is always-on composer chrome — collapsing
+                  // it with the stack hid New Worktree on compact/high-DPI Windows
+                  // where the drawer starts folded (#168641).
+                  controls={statusDrawerId}
                   onToggle={toggleStatusDrawer}
                 />
               )}
@@ -1738,7 +1742,7 @@ export function ChatBar({
                 <ComposerSurfaceBacking guidedChat={guidedChat} />
                 <ComposerCodingStatus
                   clearDraft={clearDraft}
-                  collapsed={statusDrawerCollapsed}
+                  collapsed={false}
                   cwd={cwd}
                   draftRef={draftRef}
                   guidedChat={guidedChat}

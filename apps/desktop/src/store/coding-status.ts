@@ -2,6 +2,7 @@ import { atom, computed, type ReadableAtom } from 'nanostores'
 
 import type { HermesGitWorktree, HermesRepoStatus } from '@/global'
 import { desktopGit } from '@/lib/desktop-git'
+import { cleanPath, comparisonPath } from '@/lib/path-compare'
 
 import { $projectScope, ALL_PROJECTS } from './project-scope'
 import {
@@ -18,7 +19,7 @@ import {
   $workspaceCwdOwner,
   workspaceCwdBelongsToSelectedSession
 } from './session'
-import { $focusedRuntimeId, $sessionStates } from './session-states'
+import { $focusedRuntimeId, $focusedWorkspaceCwd, $sessionStates } from './session-states'
 import { $workspaceChangeTick } from './workspace-events'
 
 // Live working-tree status for every git surface on screen — the data backbone
@@ -33,7 +34,14 @@ import { $workspaceChangeTick } from './workspace-events'
 
 const REPO_STATUS_REFRESH_DEBOUNCE_MS = 100
 
-const normalizeCwd = (cwd?: null | string): null | string => cwd?.trim() || null
+// One cache key per folder across host spellings. Windows git and Node disagree
+// on separators and drive-letter case (`C:/repo` vs `C:\repo`); without this the
+// coding rail and ⌃⇧B miss a probe that already succeeded under another spelling.
+const normalizeCwd = (cwd?: null | string): null | string => {
+  const trimmed = cwd?.trim()
+
+  return trimmed ? comparisonPath(cleanPath(trimmed)) : null
+}
 
 const EMPTY_WORKTREES: HermesGitWorktree[] = []
 
@@ -146,16 +154,16 @@ export const $repoChangeByPath = computed([$repoStatusByCwd], byCwd => {
   const map = new Map<string, RepoChangeKind>()
 
   for (const [cwd, status] of Object.entries(byCwd)) {
-    const root = (cwd || '').trim().replace(/[/\\]+$/, '')
+    const root = normalizeCwd(cwd)
 
     if (!status || !root) {
       continue
     }
 
     for (const file of status.files) {
-      const cleanPath = (file.path || '').replace(/^[/\\]+/, '')
+      const relative = (file.path || '').replace(/^[/\\]+/, '').replace(/\\/g, '/')
       const kind: RepoChangeKind = file.conflicted ? 'conflicted' : file.untracked ? 'added' : 'modified'
-      map.set(`${root}/${cleanPath}`, kind)
+      map.set(`${root}/${relative}`, kind)
     }
   }
 
@@ -169,17 +177,18 @@ export const $repoChangeByPath = computed([$repoStatusByCwd], byCwd => {
  */
 export function repoChangeKindForPath(path: string): ReadableAtom<RepoChangeKind | undefined> {
   return computed($repoChangeByPath, changes => {
-    const direct = changes.get(path)
+    const key = comparisonPath(cleanPath(path))
+    const direct = changes.get(key)
 
     if (direct) {
       return direct
     }
 
     // Check if an ancestor directory is marked 'added' (untracked directory).
-    let parent = path.replace(/[/\\]+$/, '')
+    let parent = key
 
     while (true) {
-      const lastSlash = Math.max(parent.lastIndexOf('/'), parent.lastIndexOf('\\'))
+      const lastSlash = parent.lastIndexOf('/')
 
       if (lastSlash <= 0) {
         break
@@ -517,10 +526,11 @@ export function _resetCodingStatusForTests(): void {
 // both the project state and the git truth, and coding-status already depends
 // on projects. A dependency in the other direction is a cycle.
 
-// The repo that a new worktree is cut from: the cwd of the focused surface, or
-// the root of the project the user entered. Both are things the user points at.
-// There is no "use some other project's repo" step, because that branches
-// somewhere the user never selected.
+// The repo that a new worktree is cut from: the focused runtime's cwd, the
+// focused chat's workspace folder (covers an empty runtime cwd and an unsent
+// chat), or the root of the project the user entered. Those are the folders
+// the user is pointing at. There is no "use some other project's repo" step,
+// because that branches somewhere the user never selected.
 //
 // A project root is not always a repo, so existence alone is not proof. Each
 // candidate is validated against the probe cache. This function is the only
@@ -531,16 +541,32 @@ export function _resetCodingStatusForTests(): void {
 export async function resolveWorktreeRepoPath(): Promise<string> {
   const runtimeId = $focusedRuntimeId.get()
   const scope = $projectScope.get()
+  const runtimeCwd = runtimeId ? ($sessionStates.get()[runtimeId]?.cwd ?? '') : ''
 
   const candidates = [
-    runtimeId ? ($sessionStates.get()[runtimeId]?.cwd ?? '') : '',
+    runtimeCwd,
+    $focusedWorkspaceCwd.get(),
     scope === ALL_PROJECTS ? '' : projectRootCwd($projectTree.get().find(node => node.id === scope))
   ]
+
+  const seen = new Set<string>()
 
   for (const candidate of candidates) {
     const path = candidate.trim()
 
-    if (path && (await isGitRepoPath(path))) {
+    if (!path) {
+      continue
+    }
+
+    const key = normalizeCwd(path)
+
+    if (!key || seen.has(key)) {
+      continue
+    }
+
+    seen.add(key)
+
+    if (await isGitRepoPath(path)) {
       return path
     }
   }
