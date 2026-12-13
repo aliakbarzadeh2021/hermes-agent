@@ -392,10 +392,134 @@ class TestBackup:
         assert staged_dirs, "no SQLite snapshot was staged"
         assert all(d.is_relative_to(out_zip.parent) for d in staged_dirs), staged_dirs
 
+    def test_foreign_db_suffix_does_not_abort_full_zip(self, tmp_path, monkeypatch):
+        """A non-SQLite file that merely ends in .db must be archived as a
+        regular file instead of aborting and deleting the whole backup
+        (#75724). Windows cache blobs land in Kanban workspaces this way."""
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        _make_hermes_tree(hermes_home)
+        foreign = hermes_home / "kanban" / "boards" / "b1" / "workspaces" / "w1"
+        foreign.mkdir(parents=True)
+        (foreign / "cversions.2.db").write_bytes(b"not a database at all")
 
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
 
+        out_zip = hermes_home / "backups" / "pre-update-test.zip"
+        out_zip.parent.mkdir(parents=True, exist_ok=True)
 
+        import hermes_cli.backup as backup_mod
+        result = backup_mod._write_full_zip_backup(out_zip, hermes_home)
 
+        assert result is not None, "foreign .db aborted the archive"
+        assert out_zip.exists()
+        with zipfile.ZipFile(out_zip) as zf:
+            names = zf.namelist()
+            arc = "kanban/boards/b1/workspaces/w1/cversions.2.db"
+            assert any(n.replace("\\", "/") == arc for n in names), names
+            stored = zf.read(
+                next(n for n in names if n.replace("\\", "/") == arc)
+            )
+            # Copied verbatim, not run through the SQLite backup API.
+            assert stored == b"not a database at all"
+
+    def test_real_sqlite_still_uses_backup_api(self, tmp_path, monkeypatch):
+        """Genuine databases must keep the consistent-snapshot path."""
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        _make_hermes_tree(hermes_home)
+        (hermes_home / "foreign.db").write_bytes(b"not a database at all")
+
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        out_zip = hermes_home / "backups" / "pre-update-test.zip"
+        out_zip.parent.mkdir(parents=True, exist_ok=True)
+
+        import hermes_cli.backup as backup_mod
+        copied = []
+        real_copy = backup_mod._safe_copy_db
+
+        def _spy(src, dst, *a, **kw):
+            copied.append(Path(src).name)
+            return real_copy(src, dst, *a, **kw)
+
+        monkeypatch.setattr(backup_mod, "_safe_copy_db", _spy)
+        result = backup_mod._write_full_zip_backup(out_zip, hermes_home)
+
+        assert result is not None
+        assert "memory_store.db" in copied, copied
+        # The foreign file must never reach the SQLite backup API.
+        assert "foreign.db" not in copied, copied
+
+    def test_corrupt_known_hermes_db_still_fails_closed(self, tmp_path, monkeypatch):
+        """A Hermes-owned database that cannot be snapshotted must still abort
+        the archive rather than be captured as an opaque blob."""
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        _make_hermes_tree(hermes_home)
+        (hermes_home / "state.db").write_bytes(b"corrupt, no sqlite header")
+
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        out_zip = hermes_home / "backups" / "pre-update-test.zip"
+        out_zip.parent.mkdir(parents=True, exist_ok=True)
+
+        import hermes_cli.backup as backup_mod
+        result = backup_mod._write_full_zip_backup(out_zip, hermes_home)
+
+        assert result is None, "corrupt state.db must fail closed"
+        assert not out_zip.exists()
+
+    def test_nested_known_db_still_fails_closed(self, tmp_path, monkeypatch):
+        """Hermes databases are matched by name, so a per-board kanban.db is
+        still fail-closed even though it is nested under kanban/boards/."""
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        _make_hermes_tree(hermes_home)
+        board = hermes_home / "kanban" / "boards" / "b1"
+        board.mkdir(parents=True)
+        (board / "kanban.db").write_bytes(b"corrupt, no sqlite header")
+
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        out_zip = hermes_home / "backups" / "pre-update-test.zip"
+        out_zip.parent.mkdir(parents=True, exist_ok=True)
+
+        import hermes_cli.backup as backup_mod
+        result = backup_mod._write_full_zip_backup(out_zip, hermes_home)
+
+        assert result is None, "nested corrupt kanban.db must fail closed"
+
+    def test_manual_backup_archives_foreign_db(self, tmp_path, monkeypatch):
+        """``hermes backup`` must include a foreign non-SQLite ``.db`` as a
+        regular member instead of silently dropping it (#75724 review)."""
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        _make_hermes_tree(hermes_home)
+        (hermes_home / "foreign.db").write_bytes(b"not a database at all")
+
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        out_zip = tmp_path / "backup.zip"
+        import hermes_cli.backup as backup_mod
+        copied = []
+        real_copy = backup_mod._safe_copy_db
+
+        def _spy(src, dst, *a, **kw):
+            copied.append(Path(src).name)
+            return real_copy(src, dst, *a, **kw)
+
+        monkeypatch.setattr(backup_mod, "_safe_copy_db", _spy)
+        assert backup_mod.run_backup(Namespace(output=str(out_zip))) is True
+
+        assert "foreign.db" not in copied, copied
+        with zipfile.ZipFile(out_zip) as zf:
+            assert zf.read("foreign.db") == b"not a database at all"
 
     def test_skips_symlinked_files(self, tmp_path, monkeypatch):
         """Backup must not dereference symlinks and leak files outside HERMES_HOME."""
@@ -483,6 +607,26 @@ class TestImport:
                     zf.writestr(name, content)
                 else:
                     zf.writestr(name, content)
+
+    def test_import_overwrites_existing_foreign_db(self, tmp_path, monkeypatch):
+        """Restoring a foreign ``.db`` over an existing same-path file must
+        replace bytes, not fail SQLite page restore (#75724 / #75728)."""
+        hermes_home = tmp_path / ".hermes"
+        hermes_home.mkdir()
+        (hermes_home / "foreign.db").write_bytes(b"previous foreign bytes")
+        monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+        zip_path = tmp_path / "backup.zip"
+        self._make_backup_zip(zip_path, {
+            "config.yaml": "model: test
+",
+            "foreign.db": b"not a database at all",
+        })
+
+        from hermes_cli.backup import run_import
+        assert run_import(Namespace(zipfile=str(zip_path), force=True)) is None
+        assert (hermes_home / "foreign.db").read_bytes() == b"not a database at all"
 
     def test_import_auto_installs_gateway_service(self, tmp_path, monkeypatch):
         """After a restore, run_import brings the gateway service up without

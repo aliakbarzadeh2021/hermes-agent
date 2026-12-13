@@ -25,8 +25,9 @@ from sqlite_support import RETIRED_GENERATION_DIR_SUFFIX, is_zeroed_sqlite_file
 from agent.provider_media import GENERATED_SUBDIR
 from hermes_cli.archive_safe import archive_parts_or_empty, normalize_archive_parts
 from hermes_cli.backup_atomic import _atomic_output_path, publish_private_tree
-from hermes_cli.backup_integrity import verify_sqlite_integrity
+from hermes_cli.backup_integrity import _SQLITE_HEADER, verify_sqlite_integrity
 from hermes_cli.backup_sqlite import _safe_copy_db
+from hermes_cli.sqlite_safe_read import read_header_bytes_preopen
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
 from hermes_cli.profiles_initialization import is_profile_staging
@@ -414,22 +415,29 @@ def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, ou
 def _write_zip_entries(
     zf: zipfile.ZipFile, files_to_add: list[tuple[Path, Path]], out_path: Path,
     *, on_db_failure, on_error, on_progress, track_bytes: bool) -> int:
-    """Add every ``(abs_path, rel_path)`` to *zf*, WAL-safe for ``*.db``; return bytes archived.
+    """Add every ``(abs_path, rel_path)`` to *zf*, WAL-safe for real SQLite ``*.db``; return bytes archived.
 
     ``on_db_failure(rel_path)`` runs when a SQLite snapshot fails (may raise to abort);
     ``on_error(rel_path, exc)`` records a read failure; ``on_progress(i)`` fires every 500 files;
-    ``track_bytes`` stats plain files for the size total.
+    ``track_bytes`` stats plain files for the size total. A ``.db`` that is neither a Hermes
+    store nor a SQLite header is archived as a regular file (#75724).
     """
     total_bytes = 0
     for i, (abs_path, rel_path) in enumerate(files_to_add, 1):
         try:
-            if abs_path.suffix == ".db":
+            if _use_sqlite_backup_api(abs_path, rel_path):
                 size = _zip_sqlite_snapshot(zf, abs_path, rel_path, out_path)
                 if size is None:
                     on_db_failure(rel_path)
                     continue
                 total_bytes += size
             else:
+                if abs_path.suffix == ".db":
+                    logger.warning(
+                        "%s has a .db suffix but is not a SQLite database; "
+                        "archiving it as a regular file",
+                        rel_path,
+                    )
                 warn_legacy_backup_file(abs_path)
                 _write_zip_file(zf, abs_path, str(rel_path))
                 if track_bytes:
@@ -938,7 +946,12 @@ def _import_members_exclusive(
 
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            if target.suffix == ".db":
+            # Same classifier as backup (#75724): a foreign non-SQLite ``.db`` is a plain
+            # file. Routing it through page restore fails when the destination already exists.
+            # Missing targets always use ``_import_db_member`` (raw extract when no live inode).
+            if target.suffix == ".db" and (
+                not target.exists() or _use_sqlite_backup_api(target, Path(rel))
+            ):
                 # Count before the write: afterwards the rows this import
                 # drops are gone and there is nothing left to compare.
                 before = _count_session_rows(target)
@@ -1017,6 +1030,50 @@ _QUICK_STATE_FILES = (
     "platforms/pairing",                # new location (gateway/pairing.py)
     "feishu_comment_pairing.json",      # Feishu comment subscription pairings
 )
+
+# File names of the databases Hermes owns. Matched by name rather than by full
+# relative path: the same stores appear at different depths (non-root profiles
+# resolve outside HERMES_HOME, and each non-default Kanban board keeps its own
+# kanban.db under kanban/boards/<id>/), and a Hermes database must stay
+# fail-closed wherever it lives.
+_KNOWN_HERMES_DB_NAMES = frozenset(
+    Path(entry).name for entry in _QUICK_STATE_FILES if entry.endswith(".db")
+)
+
+
+def _is_known_hermes_db(rel_path: Path) -> bool:
+    """True when *rel_path* names a database Hermes itself manages."""
+    return rel_path.name in _KNOWN_HERMES_DB_NAMES
+
+
+def _looks_like_sqlite(path: Path) -> bool:
+    """True unless *path* is positively identified as *not* SQLite.
+
+    Deliberately conservative: ``read_header_bytes_preopen`` refuses the read
+    and returns ``None`` when a live connection holds *path*, and that must not
+    be mistaken for "foreign file". Only a header we actually read, and which
+    lacks the magic bytes, downgrades a file off the SQLite backup path.
+    """
+    head = read_header_bytes_preopen(path, length=len(_SQLITE_HEADER))
+    if head is None:
+        return True
+    return head.startswith(_SQLITE_HEADER)
+
+
+def _use_sqlite_backup_api(abs_path: Path, rel_path: Path) -> bool:
+    """True when *abs_path* should be copied through the SQLite backup API.
+
+    ``.db`` is not a reserved suffix. Unrelated files use it — the report in
+    #75724 was a Windows ``cversions.2.db`` cache blob copied into a Kanban
+    workspace — and routing one of those through ``sqlite3`` raises "file is
+    not a database", which used to abort and delete the entire archive. Hermes'
+    own databases are still matched by name so a corrupt one keeps failing
+    closed rather than being captured as an opaque blob.
+    """
+    if abs_path.suffix != ".db":
+        return False
+    return _is_known_hermes_db(rel_path) or _looks_like_sqlite(abs_path)
+
 
 _QUICK_DEFAULT_KEEP = 20
 
