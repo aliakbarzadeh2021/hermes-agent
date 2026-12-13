@@ -1164,9 +1164,19 @@ class CLITuiMixin:
             event.app.invalidate()
 
     def _tui_handle_ctrl_v(self, event):
-        """Image paste for terminals without bracketed paste: GNOME Terminal/Konsole send raw
-        0x16. Terminals that intercept Ctrl+V (macOS Terminal, iTerm2, VSCode, Windows Terminal)
-        fire the bracketed-paste handler instead and never reach this."""
+        """Ctrl+V layered paste for terminals that deliver raw 0x16 (Windows console/PowerShell,
+        GNOME Terminal, Konsole): plain clipboard text first, else clipboard image attach.
+        Terminals that intercept Ctrl+V (macOS Terminal, iTerm2, VSCode, Windows Terminal) fire
+        BracketedPaste instead and never reach this. Mirrors the TUI hotkey paste flow (#169004)."""
+        from types import SimpleNamespace
+
+        from hermes_cli.clipboard import is_usable_clipboard_text, read_clipboard_text
+
+        text = read_clipboard_text()
+        if is_usable_clipboard_text(text):
+            self._tui_handle_paste(SimpleNamespace(
+                data=text, app=event.app, current_buffer=event.current_buffer))
+            return
         if self._try_attach_clipboard_image():
             event.app.invalidate()
 

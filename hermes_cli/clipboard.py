@@ -1,8 +1,9 @@
-"""Clipboard image extraction and text write for macOS, Windows, Linux, and WSL2.
+"""Clipboard image extraction and text read/write for macOS, Windows, Linux, and WSL2.
 
 No Python deps — only OS-level CLI tools: macOS osascript (always present) / pngpaste (optional)
 plus a file-url fallback for Finder copies; Windows and WSL2 PowerShell via WinForms,
 Get-Clipboard, then a file-drop fallback; Linux wl-paste (Wayland), xclip (X11).
+Text paste uses the same native backends as ui-tui/src/lib/clipboard.ts.
 """
 
 import base64
@@ -84,7 +85,16 @@ def has_clipboard_image() -> bool:
     return any(enabled and has() for enabled, has, _ in _linux_backends())
 
 
-# ── Text write (native tools, mirrors ui-tui/src/lib/clipboard.ts) ──────
+# ── Text read/write (native tools, mirrors ui-tui/src/lib/clipboard.ts) ──────
+
+# PowerShell Get-Clipboard -Raw via UTF-8 base64 so the ANSI code page cannot corrupt CJK/emoji
+# (same encoding trap as the write path).
+_PS_READ_CMD = (
+    "[Convert]::ToBase64String([System.Text.Encoding]::UTF8"
+    ".GetBytes((Get-Clipboard -Raw)))"
+)
+_CLIPBOARD_TEXT_TIMEOUT = 10
+
 
 def _write_clipboard_commands(data: bytes) -> list:
     """(argv, run_kwargs) candidates for writing *data*, in platform fallback order."""
@@ -106,12 +116,62 @@ def _write_clipboard_commands(data: bytes) -> list:
     ) if enabled]
 
 
+def _read_clipboard_commands() -> list[tuple[list[str], bool]]:
+    """(argv, decode_base64) candidates for reading clipboard text, in platform fallback order."""
+    linux = sys.platform not in ("darwin", "win32")
+    ps_argv = ["powershell", *_PS_FLAGS, "-Command", _PS_READ_CMD]
+    return [(argv, b64) for enabled, argv, b64 in (
+        (sys.platform == "darwin", ["pbpaste"], False),
+        (sys.platform == "win32", ps_argv, True),
+        (linux and _is_wsl(), ["powershell.exe", *_PS_FLAGS, "-Command", _PS_READ_CMD], True),
+        (linux and os.environ.get("WAYLAND_DISPLAY"), ["wl-paste", "--type", "text"], False),
+        (linux, ["xclip", "-selection", "clipboard", "-out"], False),
+    ) if enabled]
+
+
 def is_remote_shell_session(env=None) -> bool:
     """True inside an SSH session (mirrors ui-tui/src/lib/terminalSetup.ts). Over SSH, native
     clipboard tools write the REMOTE machine's clipboard (or an X-forwarded one), which is almost
     never what the user wants — OSC 52 reaches the LOCAL terminal instead."""
     e = os.environ if env is None else env
     return bool(e.get("SSH_CONNECTION") or e.get("SSH_TTY") or e.get("SSH_CLIENT"))
+
+
+def is_usable_clipboard_text(text: str | None) -> bool:
+    """True when *text* looks like pasteable plain text (mirrors ui-tui isUsableClipboardText)."""
+    if not text or not any(not ch.isspace() for ch in text):
+        return False
+    if "\x00" in text:
+        return False
+    suspicious = 0
+    for ch in text:
+        code = ord(ch)
+        if (code < 0x20 and ch not in "\n\r\t") or ch == "\ufffd":
+            suspicious += 1
+    return suspicious <= max(2, len(text) // 50)
+
+
+def read_clipboard_text() -> str | None:
+    """Read plain text from the system clipboard via native tools; fallback order matches the TUI:
+    pbpaste → Windows/WSL PowerShell Get-Clipboard → wl-paste → xclip. Returns None when every
+    backend fails or returns nothing usable to decode."""
+    for argv, decode_b64 in _read_clipboard_commands():
+        try:
+            result = subprocess.run(
+                argv, timeout=_CLIPBOARD_TEXT_TIMEOUT, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, check=False)
+            if result.returncode != 0:
+                continue
+            raw = result.stdout
+            if decode_b64:
+                try:
+                    return base64.b64decode(raw.strip()).decode("utf-8")
+                except (ValueError, UnicodeDecodeError):
+                    continue
+            return raw
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
 
 
 def write_clipboard_text(text: str) -> bool:
