@@ -6,7 +6,9 @@
  * a missing icudtl.dat, empty locales/, or a blank window from a missing
  * renderer bundle. macOS bundles use a framework layout and are not checked here.
  *
- * Mirrors hermes_cli/main_desktop.py::_unpacked_tree_error; keep the lists in sync.
+ * Mirrors hermes_cli/main_desktop.py::_unpacked_tree_error; keep the shared lists
+ * in sync. Note the Python side is a superset: it additionally checks the renderer
+ * chunks and the node-pty native binary on the live/staged tree.
  */
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -50,7 +52,7 @@ export function missingUnpackedFiles(appOutDir, opts = {}) {
 /** @param {{ appOutDir: string, electronPlatformName: string }} context @returns {void} */
 export function assertUnpackedComplete({ appOutDir, electronPlatformName }) {
   if (electronPlatformName === 'darwin') return
-  const missing = missingUnpackedFiles(appOutDir, { platform: electronPlatformName === 'win32' ? 'win32' : electronPlatformName })
+  const missing = missingUnpackedFiles(appOutDir, { platform: electronPlatformName })
   if (missing.length) {
     throw new Error(
       `Unpacked app is incomplete (${appOutDir}); missing: ${missing.join(', ')}. ` +
@@ -61,25 +63,46 @@ export function assertUnpackedComplete({ appOutDir, electronPlatformName }) {
 }
 
 /**
- * Paths listed inside a 7-Zip archive (`7za l -ba`), normalized to forward slashes.
+ * Entry paths from a 7-Zip technical listing (`7z l -slt`), normalized to forward
+ * slashes. In this format each entry starts at a `Path = ` line (the archive's own
+ * metadata block comes first and has `Physical Size` but no `Size = `), fields
+ * follow the `Path = ` line, and entries are separated by blank lines. Walking
+ * `Path = ` records instead of splitting on whitespace keeps names intact when
+ * they contain spaces ("locales/zh CN.pak" must not become "CN.pak", and
+ * "backup icudtl.dat" must not pass for "icudtl.dat").
+ * @param {string} listing raw `7z l -slt` output
+ * @returns {string[]}
+ */
+export function parseSevenZipListing(listing) {
+  const records = []
+  let current = null
+  for (const rawLine of listing.split('\n')) {
+    const line = rawLine.replace(/\r/g, '')
+    const pathMatch = /^[ \t]*Path = (.*)$/.exec(line)
+    if (pathMatch) {
+      current = { name: pathMatch[1], hasSize: false, dir: false }
+      records.push(current)
+      continue
+    }
+    if (!current) continue
+    if (/^[ \t]*Size = /.test(line)) current.hasSize = true
+    if (/^[ \t]*Folder = \+/.test(line)) current.dir = true
+  }
+  return records.filter(r => r.hasSize && !r.dir).map(r => r.name.replace(/\\/g, '/'))
+}
+
+/**
+ * Paths listed inside a 7-Zip archive (`7z l -slt`), normalized to forward slashes.
  * @param {string} archive
  * @param {string} sevenZipBin
  * @returns {string[]}
  */
 export function listArchivePaths(archive, sevenZipBin) {
-  const listing = execFileSync(sevenZipBin, ['l', '-ba', archive], {
+  const listing = execFileSync(sevenZipBin, ['l', '-slt', archive], {
     encoding: 'utf8',
     maxBuffer: 16 * 1024 * 1024,
   })
-  return listing
-    .split(/\r?\n/)
-    .map(line => line.trim())
-    .filter(Boolean)
-    .map(line => {
-      const parts = line.split(/\s+/)
-      return (parts[parts.length - 1] || '').replace(/\\/g, '/')
-    })
-    .filter(Boolean)
+  return parseSevenZipListing(listing)
 }
 
 /**
@@ -111,6 +134,9 @@ export function missingChromiumRuntimeInListing(names, opts = {}) {
  * @returns {void}
  */
 export function assertElectronRuntimeSource(electron, sevenZipBin, opts = {}) {
+  if (!fs.existsSync(electron)) {
+    throw new Error(`Prepared Electron input not found: ${electron}`)
+  }
   const stat = fs.statSync(electron)
   if (stat.isDirectory()) {
     const missing = missingChromiumRuntimeFiles(electron, opts)

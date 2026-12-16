@@ -7,6 +7,7 @@ import {
   assertUnpackedComplete,
   missingChromiumRuntimeInListing,
   missingUnpackedFiles,
+  parseSevenZipListing,
   WIN32_RUNTIME_DLLS,
 } from './assert-unpacked-complete.mjs'
 
@@ -77,4 +78,73 @@ it('assertElectronRuntimeSource accepts a complete directory', async () => {
 it('assertElectronRuntimeSource refuses a directory missing icudtl.dat', async () => {
   const root = await tree('icudtl.dat')
   expect(() => assertElectronRuntimeSource(root, null, { platform: 'win32' })).toThrow(/icudtl\.dat/)
+})
+
+it('parseSevenZipListing keeps entry names with spaces intact', () => {
+  // Real `7z 24.09 l -slt` layout: one ten-dash separator before the entries,
+  // entries then separated by blank lines, each starting at a `Path = ` line.
+  const listing = [
+    '7-Zip 24.09 (x64) : Copyright (c) 1999-2024 Igor Pavlov : 2024-11-29', '',
+    'Listing archive: test.zip', '',
+    '--',
+    'Path = test.zip',
+    'Type = zip',
+    'Physical Size = 1062', '',
+    '----------',
+    'Path = icudtl.dat',
+    'Folder = -',
+    'Size = 100', '',
+    'Path = spaced dir\\icudtl backup.dat',
+    'Folder = -',
+    'Size = 50', '',
+    'Path = locales\\zh CN.pak',
+    'Folder = -',
+    'Size = 20', '',
+    'Path = locales',
+    'Folder = +',
+    'Size = 0', '',
+  ].join('\n')
+  expect(parseSevenZipListing(listing)).toEqual([
+    'icudtl.dat',
+    'spaced dir/icudtl backup.dat',
+    'locales/zh CN.pak',
+  ])
+})
+
+it('a name merely ending in icudtl.dat does not satisfy icudtl.dat', () => {
+  // The old `l -ba` whitespace split truncated "backup icudtl.dat" to "icudtl.dat":
+  // a zip without a real icudtl.dat then passed the guard (review of e7270dfb).
+  const names = parseSevenZipListing(
+    [
+      '--',
+      'Path = test.zip',
+      'Type = zip',
+      'Physical Size = 400', '',
+      '----------',
+      'Path = backup icudtl.dat',
+      'Folder = -',
+      'Size = 50', '',
+      'Path = resources.pak',
+      'Folder = -',
+      'Size = 300', '',
+      'Path = locales\\en-US.pak',
+      'Folder = -',
+      'Size = 20', '',
+      'Path = ffmpeg.dll',
+      'Folder = -',
+      'Size = 1', '',
+      'Path = libEGL.dll',
+      'Folder = -',
+      'Size = 1', '',
+      'Path = libGLESv2.dll',
+      'Folder = -',
+      'Size = 1', '',
+    ].join('\n')
+  )
+  expect(missingChromiumRuntimeInListing(names, { platform: 'win32' })).toEqual(['icudtl.dat'])
+})
+
+it('assertElectronRuntimeSource reports a missing input instead of ENOENT', () => {
+  expect(() => assertElectronRuntimeSource('/definitely/not/here.zip', null, { platform: 'win32' }))
+    .toThrow(/not found/)
 })
